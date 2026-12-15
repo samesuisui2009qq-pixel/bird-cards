@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>鸟种海拔分布</title>
+<style>
+  :root{--paper:#fdfcf8;--ink:#22322b;--muted:#959c94}
+  *{box-sizing:border-box}
+  body{margin:0;padding:16px;color:var(--ink);font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+       background:#eeece4;display:flex;gap:14px;align-items:flex-start;justify-content:center}
+  .card{background:var(--paper);border:1px solid #e3ded0;border-radius:10px;box-shadow:0 10px 26px -22px rgba(20,30,25,.7);padding:4px}
+  #chart{width:378px;max-width:56vw}
+  #chart svg{display:block;width:100%;height:auto}
+  aside{width:208px;display:flex;flex-direction:column;gap:8px}
+  textarea{height:196px;padding:8px 10px;border:1px solid #ddd7c7;border-radius:8px;background:#fdfcf8;
+           font:11.5px/1.85 ui-monospace,Consolas,monospace;color:var(--ink);resize:vertical;outline:none;white-space:pre}
+  textarea:focus{border-color:#9fb8a9}
+  .row{display:flex;gap:8px}
+  button{flex:1;font:inherit;font-size:11.5px;padding:6px 6px;border:1px solid #d3ccba;border-radius:8px;
+         background:#fdfcf8;color:#5b665f;cursor:pointer}
+  button:hover{background:#f4f0e4}
+  button.on{background:#dfe9e1;border-color:#9fb8a9;color:#2c473a}
+  .hint{font-size:10.5px;line-height:1.65;color:var(--muted)}
+  code{background:#eae5d7;border-radius:4px;padding:1px 3px;font-size:10px;color:#4c5a52}
+  @media (max-width:820px){body{flex-direction:column;align-items:center} #chart{max-width:92vw} aside{width:min(300px,92vw)}}
+</style>
+</head>
+<body>
+  <div class="card" id="chart"></div>
+  <aside>
+    <textarea id="input" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="m-v" class="on">竖轴</button>
+      <button id="m-r">行式</button>
+      <button id="btn-sort" title="按上限排序">上限 ↑</button>
+    </div>
+    <div class="row"><button id="btn-png">导出 PNG</button><button id="btn-sample">示例</button></div>
+    <div class="hint">
+      <code>灰喉山椒鸟 500-1300</code><br>
+      <code>大鹃鵙 1500</code><br>
+      <code>灰山椒鸟 低海拔</code>
+    </div>
+  </aside>
+
+<script>
+(() => {
+  "use strict";
+  const SANS = "'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  const KEY = "bird-alt-v4";
+  const DOT = ["#1f6f9c","#c2452d","#3f7f34","#7b3f9e","#a86f00","#2a4d70","#a8325a","#0f7f6d","#6d4c2f","#4a4f7a"];
+  const SAMPLE = ["灰喉山椒鸟 500-1300","灰山椒鸟 低海拔","粉红山椒鸟 300-1800","短嘴山椒鸟 1000-2800","赤红山椒鸟 500-1500","大鹃鵙 1500"].join("\n");
+
+  const chart = document.getElementById("chart");
+  const input = document.getElementById("input");
+  const mctx = document.createElement("canvas").getContext("2d");
+  const textW = (t, f) => { mctx.font = f; return mctx.measureText(t).width; };
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const clip = (t, max, f) => {
+    if (textW(t, f) <= max) return t;
+    let s = t; while (s.length > 1 && textW(s + "…", f) > max) s = s.slice(0, -1);
+    return s + "…";
+  };
+  const r10 = v => Math.round(v / 10) * 10;
+
+  function parse(text) {
+    const placed = [], loose = [];
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      const m = line.match(/(\d+(?:\.\d+)?)\s*(?:[-\u2013\u2014~\u81f3\u5230]\s*(\d+(?:\.\d+)?))?\s*(?:m|\u7c73)?\s*$/i);
+      if (m) {
+        const a = Math.max(0, r10(+m[1])), b = m[2] != null ? Math.max(0, r10(+m[2])) : a;
+        const name = line.slice(0, m.index).replace(/[,，;；:：\s]+$/, "").trim() || "未命名";
+        placed.push({ name, low: Math.min(a, b), high: Math.max(a, b), mid: (Math.min(a, b) + Math.max(a, b)) / 2 });
+      } else {
+        const kw = line.match(/(低海拔|不限|无要求|未知)\s*$/);
+        loose.push({
+          name: (kw ? line.slice(0, kw.index) : line).replace(/[,，;；:：\s]+$/, "").trim() || line,
+          tag: kw ? kw[1] : "低海拔"
+        });
+      }
+    }
+    return { placed, loose };
+  }
+
+  let mode = localStorage.getItem(KEY + "-mode") || "r";
+  let sortDir = localStorage.getItem(KEY + "-sort") || "desc";
+  if (location.hash === "#rows") mode = "r";
+  if (location.hash === "#v") mode = "v";
+  let W = 252, H = 412, maxAlt = 3000;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  chart.appendChild(svg);
+
+  /* ---------- 竖轴：每条色带右侧紧跟自己的名字，逐条右移成阶梯 ---------- */
+  function renderV() {
+    const { placed, loose } = parse(input.value);
+    const need = placed.length ? Math.max(...placed.map(p => p.high)) : 3000;
+    maxAlt = Math.max(1000, Math.ceil((need + 120) / 500) * 500);
+
+    const AXIS_X = 78, TOP = 38, BOTTOM = 388;
+    const nameFont = `11px ${SANS}`, valFont = `8.5px ${SANS}`, NAME_MAX = 98;
+
+    const laneEnds = [];
+    for (const p of [...placed].sort((a, b) => a.low - b.low)) {
+      let lane = laneEnds.findIndex(end => p.low > end + 60);
+      if (lane < 0) { lane = laneEnds.length; laneEnds.push(0); }
+      laneEnds[lane] = Math.max(laneEnds[lane], p.high);
+      p.lane = lane;
+    }
+    const laneCount = Math.max(1, laneEnds.length);
+    const pitch = Math.min(5.2, 26 / laneCount);
+    const labelStart = AXIS_X + 6 + laneCount * pitch + 6;
+    const labelStep = Math.max(13, Math.min(24, 120 / laneCount));
+    const lx = lane => labelStart + lane * labelStep;
+
+    const tailGap = 15;
+    const looseY = loose.map((_, i) => BOTTOM - 18 - (loose.length - 1 - i) * tailGap);
+    const floor = BOTTOM - 6 - (loose.length ? loose.length * tailGap + 14 : 0);
+
+    const yFor = a => BOTTOM - (a / maxAlt) * (BOTTOM - TOP);
+    const rows = placed.map((p, k) => ({ ...p, k, y: yFor(p.mid), ty: yFor(p.mid) })).sort((a, b) => a.y - b.y);
+    const gap = 15;
+    let last = -1e9;
+    for (const r of rows) { r.ty = Math.max(r.y, last + gap); last = r.ty; }
+    if (rows.length) {
+      const over = rows[rows.length - 1].ty - floor;
+      if (over > 0) { for (const r of rows) r.ty -= over; }
+      const up = (TOP + 2) - rows[0].ty;
+      if (up > 0) { for (const r of rows) r.ty += up; }
+    }
+
+    const valOf = r => (r.low === r.high ? `${r.low} m` : `${r.low}-${r.high} m`);
+    let maxX = 0;
+    for (const r of rows) {
+      const nm = clip(r.name, NAME_MAX, nameFont);
+      maxX = Math.max(maxX, lx(r.lane || 0) + textW(nm, nameFont) + 5 + textW(valOf(r), valFont));
+    }
+    for (const l of loose) {
+      maxX = Math.max(maxX, labelStart + textW(clip(l.name, NAME_MAX, nameFont), nameFont) + 5 + textW(l.tag, valFont));
+    }
+    W = Math.max(252, Math.ceil(maxX) + 8);
+    H = 412;
+    chart.style.width = Math.round(W * 1.5) + "px";
+    const BAND_R = W - 8;
+
+    const step = maxAlt > 4000 ? 1000 : 500;
+    const o = [];
+    o.push(`<rect x="0" y="0" width="${W}" height="${H}" fill="#fdfcf8"/>`);
+    o.push(`<rect x="${AXIS_X}" y="${TOP}" width="${BAND_R - AXIS_X}" height="${BOTTOM - TOP}" fill="#f4f6f2"/>`);
+
+    for (let v = 0; v <= maxAlt + 1; v += step) {
+      const y = yFor(v);
+      o.push(`<line x1="${AXIS_X}" y1="${y.toFixed(1)}" x2="${BAND_R}" y2="${y.toFixed(1)}" stroke="#ded9ca" stroke-width="1" stroke-dasharray="2 4"/>`);
+      o.push(`<text x="${AXIS_X - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-family="${SANS}" font-size="8.5" fill="#9aa29a">${v}</text>`);
+    }
+    o.push(`<line x1="${AXIS_X}" y1="${TOP - 6}" x2="${AXIS_X}" y2="${BOTTOM + 4}" stroke="#a9b3a9" stroke-width="1.2"/>`);
+    o.push(`<text x="${W - 10}" y="${TOP - 7}" text-anchor="end" font-family="${SANS}" font-size="8.5" fill="#a3aaa2">海拔 m</text>`);
+    o.push(`<text x="12" y="18" font-family="${SANS}" font-size="11" fill="#3b4a43">鸟种海拔分布</text>`);
+
+    for (const r of rows) {
+      const c = DOT[(r.lane || 0) % DOT.length];
+      const yHi = yFor(r.high), yLo = yFor(r.low);
+      const bx = AXIS_X + 2.5 + (r.lane || 0) * pitch;
+      if (yHi !== yLo) {
+        o.push(`<line x1="${bx}" y1="${yHi.toFixed(1)}" x2="${bx}" y2="${yLo.toFixed(1)}" stroke="${c}" stroke-width="3.2" stroke-linecap="round" opacity=".68"/>`);
+        o.push(`<circle cx="${bx}" cy="${yHi.toFixed(1)}" r="1.6" fill="#fdfcf8"/>`);
+        o.push(`<circle cx="${bx}" cy="${yLo.toFixed(1)}" r="1.6" fill="#fdfcf8"/>`);
+      } else {
+        o.push(`<circle cx="${bx}" cy="${r.y.toFixed(1)}" r="2.5" fill="${c}"/>`);
+      }
+      const nm = clip(r.name, NAME_MAX, nameFont);
+      const lx0 = lx(r.lane || 0);
+      o.push(`<text x="${lx0.toFixed(1)}" y="${(r.ty + 3.6).toFixed(1)}" font-family="${SANS}" font-size="11" fill="${c}">${esc(nm)}</text>`);
+      o.push(`<text x="${(lx0 + textW(nm, nameFont) + 5).toFixed(1)}" y="${(r.ty + 3.4).toFixed(1)}" font-family="${SANS}" font-size="8.5" fill="#98a098">${esc(valOf(r))}</text>`);
+    }
+
+    loose.forEach((l, i) => {
+      const y = looseY[i];
+      if (i === 0) o.push(`<line x1="${AXIS_X}" y1="${(y - 10).toFixed(1)}" x2="${BAND_R}" y2="${(y - 10).toFixed(1)}" stroke="#e6e1d2" stroke-width="1"/>`);
+      const nm = clip(l.name, NAME_MAX, nameFont);
+      o.push(`<text x="${labelStart.toFixed(1)}" y="${(y + 3.6).toFixed(1)}" font-family="${SANS}" font-size="11" fill="#7d8780">${esc(nm)}</text>`);
+      o.push(`<text x="${(labelStart + textW(nm, nameFont) + 5).toFixed(1)}" y="${(y + 3.4).toFixed(1)}" font-family="${SANS}" font-size="8.5" fill="#b0b5ad">${esc(l.tag)}</text>`);
+    });
+
+    finish(o);
+  }
+
+  /* ---------- 行式：每种鸟一行，名字/横条/数值同一条水平线 ---------- */
+  function renderR() {
+    const { placed, loose } = parse(input.value);
+    const need = placed.length ? Math.max(...placed.map(p => p.high)) : 3000;
+    maxAlt = Math.max(1000, Math.ceil((need + 100) / 500) * 500);
+
+    const NAME_FONT = `10.5px ${SANS}`, ROWH = 23, TOP = 34, RIGHT = 58;
+    let nmMax = 40;
+    for (const p of placed) nmMax = Math.max(nmMax, textW(p.name, NAME_FONT));
+    for (const l of loose) nmMax = Math.max(nmMax, textW(l.name, NAME_FONT));
+    const LEFT = Math.round(Math.min(138, Math.max(72, 10 + nmMax + 10)));
+
+    W = 340;
+    const rows = placed.slice().sort((a, b) => sortDir === "asc" ? (a.high - b.high || a.low - b.low) : (b.high - a.high || a.low - b.low)).map((p, i) => ({ ...p, k: i, loose: false }))
+      .concat(loose.map((l, i) => ({ ...l, k: placed.length + i, loose: true })));
+    const plotR = W - RIGHT;
+    const plotB = TOP + Math.max(rows.length, 1) * ROWH;
+    H = plotB + 34;
+    chart.style.width = "460px";
+
+    const xFor = a => LEFT + (a / maxAlt) * (plotR - LEFT);
+    const step = maxAlt > 4000 ? 1000 : 500;
+    const o = [];
+    o.push(`<rect x="0" y="0" width="${W}" height="${H}" fill="#fdfcf8"/>`);
+    o.push(`<rect x="${LEFT}" y="${TOP}" width="${plotR - LEFT}" height="${plotB - TOP}" fill="#f4f6f2"/>`);
+    o.push(`<text x="10" y="19" font-family="${SANS}" font-size="11" fill="#3b4a43">鸟种海拔分布</text>`);
+
+    for (let v = 0; v <= maxAlt + 1; v += step) {
+      const x = xFor(v);
+      o.push(`<line x1="${x.toFixed(1)}" y1="${TOP}" x2="${x.toFixed(1)}" y2="${plotB}" stroke="#ded9ca" stroke-width="1" stroke-dasharray="2 4"/>`);
+      o.push(`<text x="${x.toFixed(1)}" y="${plotB + 13}" text-anchor="middle" font-family="${SANS}" font-size="8.5" fill="#9aa29a">${v}</text>`);
+    }
+    o.push(`<text x="${plotR}" y="${plotB + 27}" text-anchor="end" font-family="${SANS}" font-size="8" fill="#a3aaa2">海拔 m</text>`);
+
+    let looseStart = -1;
+    rows.forEach((r, i) => {
+      const cy = TOP + ROWH * (i + 0.5);
+      const c = DOT[r.k % DOT.length];
+      if (r.loose && looseStart < 0) {
+        looseStart = i;
+        o.push(`<line x1="8" y1="${(cy - ROWH / 2).toFixed(1)}" x2="${plotR}" y2="${(cy - ROWH / 2).toFixed(1)}" stroke="#e6e1d2" stroke-width="1"/>`);
+      }
+      o.push(`<text x="10" y="${(cy + 3.5).toFixed(1)}" font-family="${SANS}" font-size="10.5" fill="${r.loose ? "#7d8780" : c}">${esc(clip(r.name, LEFT - 20, NAME_FONT))}</text>`);
+
+      if (r.loose) {
+        o.push(`<text x="${LEFT + 5}" y="${(cy + 3).toFixed(1)}" font-family="${SANS}" font-size="8.5" fill="#b0b5ad">${esc(r.tag || "低海拔")}</text>`);
+        return;
+      }
+      const x0 = xFor(r.low), x1 = xFor(r.high);
+      const rt = r.low === r.high ? `${r.low} m` : `${r.low}-${r.high} m`;
+      if (x1 - x0 < 4) {
+        o.push(`<line x1="${x0.toFixed(1)}" y1="${(cy - 5.5).toFixed(1)}" x2="${x0.toFixed(1)}" y2="${(cy + 5.5).toFixed(1)}" stroke="${c}" stroke-width="3" stroke-linecap="round" opacity=".7"/>`);
+      } else {
+        o.push(`<rect x="${x0.toFixed(1)}" y="${(cy - 4).toFixed(1)}" width="${(x1 - x0).toFixed(1)}" height="8" rx="4" fill="${c}" fill-opacity=".55" stroke="${c}" stroke-opacity=".35" stroke-width="0.8"/>`);
+      }
+      o.push(`<text x="${W - 8}" y="${(cy + 3).toFixed(1)}" text-anchor="end" font-family="${SANS}" font-size="8.5" fill="#98a098">${esc(rt)}</text>`);
+    });
+
+    finish(o);
+  }
+
+  function finish(o) {
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg.innerHTML = o.join("");
+  }
+
+  function render() {
+    document.getElementById("m-v").classList.toggle("on", mode === "v");
+    document.getElementById("m-r").classList.toggle("on", mode === "r");
+    const bs = document.getElementById("btn-sort");
+    if (bs) bs.textContent = sortDir === "asc" ? "上限 ↑" : "上限 ↓";
+    if (mode === "v") renderV(); else renderR();
+  }
+
+  function toPNG(scale = 4) {
+    const clone = svg.cloneNode(true);
+    clone.setAttribute("width", W * scale);
+    clone.setAttribute("height", H * scale);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    const xml = new XMLSerializer().serializeToString(clone);
+    const url = URL.createObjectURL(new Blob([xml], { type: "image/svg+xml;charset=utf-8" }));
+    return new Promise((res, rej) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const cv = document.createElement("canvas");
+          cv.width = W * scale; cv.height = H * scale;
+          const cx = cv.getContext("2d");
+          cx.fillStyle = "#fdfcf8"; cx.fillRect(0, 0, cv.width, cv.height);
+          cx.drawImage(img, 0, 0, cv.width, cv.height);
+          URL.revokeObjectURL(url);
+          res(cv.toDataURL("image/png"));
+        } catch (e) { rej(e); }
+      };
+      img.onerror = () => rej(new Error("svg load failed"));
+      img.src = url;
+    });
+  }
+
+  let t = null;
+  input.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => { render(); localStorage.setItem(KEY, input.value); }, 90); });
+  document.getElementById("btn-sample").addEventListener("click", () => { input.value = SAMPLE; render(); localStorage.setItem(KEY, input.value); });
+  document.getElementById("m-v").addEventListener("click", () => { mode = "v"; localStorage.setItem(KEY + "-mode", mode); render(); });
+  document.getElementById("m-r").addEventListener("click", () => { mode = "r"; localStorage.setItem(KEY + "-mode", mode); render(); });
+  document.getElementById("btn-sort").addEventListener("click", () => { sortDir = sortDir === "asc" ? "desc" : "asc"; localStorage.setItem(KEY + "-sort", sortDir); render(); });
+  document.getElementById("btn-png").addEventListener("click", async () => {
+    const dataUrl = await toPNG(4);
+    const a = document.createElement("a");
+    a.href = dataUrl; a.download = "鸟种海拔-" + (mode === "v" ? "竖轴" : "行式") + ".png"; a.click();
+  });
+
+  input.value = localStorage.getItem(KEY) || SAMPLE;
+  render();
+})();
+</script>
+</body>
+</html>
